@@ -1,5 +1,5 @@
 /* RoadxSolution-mcsearch — RoadX Solutions brand style, matching the
-   web copy: Barlow type, deep navy (#0a1f3c) surfaces, vivid
+   Website copy: Barlow type, deep navy (#0a1f3c) surfaces, vivid
    red (#d21f2b) accents, white rounded cards on a light-grey-blue
    background. Base type is 16px so the site reads at 100% browser zoom
    the way it used to read at 125%. */
@@ -592,7 +592,7 @@ input.input-narrow { width: 130px; padding: 6px; }
 }
 
 
-/* ---- UI/UX fixes 2026-11-29 (all 5 major, web copy only) ---- */
+/* ---- UI/UX fixes 2026-11-29 (all 5 major, website copy only) ---- */
 /* 1. Slim sticky public header for logged-out pages: logo home, Carrier
    Search, Log In / Sign Up, dark-mode toggle. */
 .public-header { position: sticky; top: 0; z-index: 50; display: flex;

@@ -1,0 +1,55 @@
+{% extends "base.html" %}
+{% block title %}Scan History{% endblock %}
+{% block content %}
+<div class="hero"><h1>Scan History</h1>
+<p>Every scan you ran — what range, how many checked, how many were good.</p>
+<p class="next">To run a new scan, go to the MC Scanner page.</p></div>
+<div class="card"><div class="table-wrap"><table>
+  <thead><tr><th>Date</th><th>Scan ID</th><th>Start MC</th><th>End MC</th><th>Checked</th><th>Qualified</th><th>Errors</th><th>Not Found</th><th>Duration</th><th>Status</th><th>Carriers</th></tr></thead>
+  <tbody>
+  {% for s in scans %}
+    <tr>
+      <td>{{ s.started_at }}</td><td>{{ s.scan_id }}</td><td>{{ s.start_mc }}</td><td>{{ s.end_mc }}</td>
+      <td>{{ s.checked }}</td><td>{{ s.qualified }}</td><td>{{ s.errors }}</td><td>{{ s.not_found }}</td>
+      <td>{{ '%02d:%02d' % ((s.duration_seconds or 0)//60, (s.duration_seconds or 0)%60) }}</td>
+      <td><span class="pill {% if s.status=='Completed' %}green{% else %}yellow{% endif %}">{{ s.status }}</span></td>
+      <td><a class="btn secondary small" href="{{ url_for('qualified', scan_id=s.scan_id) }}">View carriers</a></td>
+    </tr>
+  {% else %}
+    <tr><td colspan="11" class="empty">No scans yet.</td></tr>
+  {% endfor %}
+  </tbody>
+</table></div>
+{% if not scans %}
+<div class="empty-state">
+  <h3>No scans yet</h3>
+  <p>Run your first scan on the MC Scanner page — pick an MC range and press Start Scanning.</p>
+  <a class="btn" href="{{ url_for('dashboard') }}">Go to MC Scanner</a>
+</div>
+{% endif %}
+{% if pages > 1 %}
+<div class="pagination">
+  {% if prev_url %}<a class="btn secondary" href="{{ prev_url }}">← Previous</a>{% endif %}
+  <span class="muted">Page {{ page }} of {{ pages }} — {{ total_scans }} scans, {{ total_runs }} Motus runs</span>
+  {% if next_url %}<a class="btn secondary" href="{{ next_url }}">Next →</a>{% endif %}
+</div>
+{% endif %}
+</div>
+{% if runs %}
+<div class="card"><h2>Motus runs</h2><div class="table-wrap"><table>
+  <thead><tr><th>Date</th><th>Type</th><th>Label</th><th>Total</th><th>Checked</th><th>Qualified</th><th>Errors</th><th>Status</th><th>Carriers</th></tr></thead>
+  <tbody>
+  {% for r in runs %}
+    <tr><td>{{ r.created_at }}</td><td>{{ r.kind }}</td><td>{{ r.label }}</td><td>{{ r.total }}</td><td>{{ r.checked }}</td><td>{{ r.qualified }}</td><td>{{ r.errors }}</td><td>{{ r.status }}</td>
+    <td>{% if r.kind == 'register' %}<a class="btn secondary small" href="{{ url_for('register_qualified', scan_id='motus-' ~ r.id) }}">View carriers</a>{% else %}<a class="btn secondary small" href="{{ url_for('motus_qualified', scan_id='motus-' ~ r.id) }}">View carriers</a>{% endif %}</td></tr>
+  {% endfor %}
+  </tbody>
+</table></div></div>
+{% else %}
+<div class="card"><div class="empty-state">
+  <h3>No Motus runs yet</h3>
+  <p>Run a Motus search and it will show up here.</p>
+  <a class="btn" href="{{ url_for('motus_search') }}">Go to Motus Search</a>
+</div></div>
+{% endif %}
+{% endblock %}

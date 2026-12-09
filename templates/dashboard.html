@@ -1,0 +1,95 @@
+{% extends "base.html" %}
+{% block title %}Dashboard{% endblock %}
+{% block content %}
+<div class="hero">
+  <h1>MC Scanner</h1>
+  <p>Check a whole range of MC numbers at once — we look up each one live on FMCSA SAFER and keep only the good carriers.</p>
+  {% if user.plan == 'Demo' %}
+    {% if demo_expired %}
+      <p class="alert">Your 7-day demo has ended. $5/month to continue — contact the owner (WhatsApp {% include "_whatsapp_icon.html" %}<a href="https://wa.me/923394126983" target="_blank" rel="noopener">+92 339 4126983</a>, email zackalbert.dispatch@gmail.com).</p>
+    {% else %}
+      <p class="notice">Demo trial: {{ demo_days_left }} day{{ 's' if demo_days_left != 1 else '' }} left — $0 7-day trial, full access. When the trial ends your account will be closed — $5/month to continue. Contact the owner: {% include "_whatsapp_icon.html" %}<a href="https://wa.me/923394126983" target="_blank" rel="noopener">+92 339 4126983</a> · zackalbert.dispatch@gmail.com.</p>
+    {% endif %}
+  {% elif access_end_date and not user.is_admin %}
+    {% if demo_expired %}
+      <p class="alert">Your access has ended. $5/month to continue — contact the owner (WhatsApp {% include "_whatsapp_icon.html" %}<a href="https://wa.me/923394126983" target="_blank" rel="noopener">+92 339 4126983</a>, email zackalbert.dispatch@gmail.com).</p>
+    {% else %}
+      <p class="notice">Your access ends on {{ access_end_date }} — {{ demo_days_left }} day{{ 's' if demo_days_left != 1 else '' }} left. When your access ends your account will be closed — $5/month to continue. Contact the owner to extend or change your plan: {% include "_whatsapp_icon.html" %}<a href="https://wa.me/923394126983" target="_blank" rel="noopener">+92 339 4126983</a> · zackalbert.dispatch@gmail.com.</p>
+    {% endif %}
+  {% endif %}
+  <p class="next">What to do: type a Start MC and an End MC below, then press Start Scanning.</p>
+  <div class="steps">
+    <div class="step"><b class="num">1</b> Type the MC range</div>
+    <div class="step"><b class="num">2</b> Press Start Scanning</div>
+    <div class="step"><b class="num">3</b> Call the Qualified carriers</div>
+  </div>
+</div>
+
+<div class="card">
+  <form id="scan-form" data-api-status="{{ url_for('api_status') }}" data-api-start="{{ url_for('api_start_scan') }}" data-api-resume="{{ url_for('api_resume_scan') }}" data-api-stop="{{ url_for('api_stop_scan') }}" data-qualified-url="{{ url_for('qualified') }}">
+    <div class="form-row fleet-row mb-12">
+      <div class="fleet-box"><label>Fleet size — Min power units</label><input type="number" id="min_pu" name="min_pu" min="0" placeholder="No min"></div>
+      <div class="fleet-box"><label>Fleet size — Max power units</label><input type="number" id="max_pu" name="max_pu" min="0" placeholder="No max"></div>
+      <div class="fleet-hint"><label>&nbsp;</label><span class="muted">Only carriers with this many power units qualify — leave blank for no limit.</span></div>
+    </div>
+    <div class="form-row">
+      <div><label>Start MC — first number in the range</label><input type="number" id="start_mc" name="start_mc" placeholder="e.g. 1630000"></div>
+      <div><label>End MC — last number in the range</label><input type="number" id="end_mc" name="end_mc" placeholder="e.g. 1630100"></div>
+      <div><label>Commodity filter — only show carriers that haul this</label>
+        <select id="commodity">
+          <option value="">Select All</option>
+          {% for c in commodities %}<option value="{{ c }}">{{ c }}</option>{% endfor %}
+        </select>
+      </div>
+      <div><button class="btn" id="btn-start" type="submit">Start Scanning</button></div>
+      <div><button class="btn hidden" id="btn-resume" type="button">Resume Scan</button></div>
+      <div><button class="btn secondary" id="btn-stop" type="button" disabled>Stop</button></div>
+      <div><a class="btn secondary" href="{{ url_for('api_scan_csv') }}">Download CSV ({{ scan_csv_count }} carriers)</a></div>
+    </div>
+    <p class="muted hidden" id="commodity-note"></p>
+    <p class="notice hidden" id="scan-message"></p>
+  </form>
+  <div class="mt-14">
+    <div class="progress"><div id="bar"></div></div>
+    <p class="muted" id="progress-text">Idle — no scan running.</p>
+  </div>
+</div>
+
+<div class="grid cols-7 mb-18">
+  <div class="stat"><div class="label">Checked</div><div class="value" id="st-checked">0</div></div>
+  <div class="stat"><div class="label">Qualified</div><div class="value green" id="st-qualified">0</div></div>
+  <div class="stat"><div class="label">Errors</div><div class="value red" id="st-errors">0</div></div>
+  <div class="stat"><div class="label">Not Found</div><div class="value" id="st-notfound">0</div></div>
+  <div class="stat"><div class="label">Elapsed</div><div class="value" id="st-elapsed">00:00</div></div>
+  <div class="stat"><div class="label">Time Left</div><div class="value" id="st-eta">--:--</div></div>
+  <div class="stat"><div class="label">Speed</div><div class="value orange" id="st-speed">0/min</div></div>
+</div>
+<p class="muted legend-note">Qualified = authorised carriers with matching cargo — these are the ones to call. Not Found = no SAFER record for that MC. Errors = the check failed, try again later.</p>
+
+<div class="card">
+  <h2>Live Log — Showing latest 25</h2>
+  <div class="table-wrap"><table>
+    <thead><tr><th>MC</th><th>Status</th><th>Entity</th><th>PU</th><th>Cargo</th><th>Checked At</th><th>Note</th></tr></thead>
+    <tbody id="log-body">
+      {% for r in log %}
+      <tr><td>MC-{{ r.mc_number }}</td><td>{{ r.status }}</td><td>{{ r.entity }}</td><td>{{ r.power_units }}</td><td>{{ r.cargo }}</td><td>{{ r.checked_at }}</td><td>{{ r.note }}</td></tr>
+      {% else %}
+      <tr><td colspan="7" class="empty">No checks yet — start a scan above and the results will show up here, newest first.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table></div>
+</div>
+
+<div class="card">
+  <h2>Smart Pickup Line</h2>
+  <p class="muted">Say this when a carrier answers the phone. Line {{ pickup_idx }} of {{ pickup_total }} — changes daily.</p>
+  {% if pickup_category %}<p><span class="pill green">{{ pickup_category }}</span></p>{% endif %}
+  <p class="line-card" id="pickup-line">{{ pickup_line }}</p>
+  <button class="btn secondary small" type="button" id="copy-line-btn" data-line="{{ pickup_line }}">Copy Line</button>
+  <a class="btn secondary small" href="{{ url_for('dashboard', pickup=pickup_next) }}">Get Another Line</a>
+  <a class="btn secondary small" href="{{ url_for('pickup_lines') }}">All Pickup Lines</a>
+</div>
+<script src="{{ url_for('static', filename='pickup_line.js') }}"></script>
+
+<script src="{{ url_for('static', filename='dashboard.js') }}"></script>
+{% endblock %}

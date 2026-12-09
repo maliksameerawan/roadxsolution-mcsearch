@@ -1,0 +1,110 @@
+{% extends "base.html" %}
+{% block title %}{{ title }}{% endblock %}
+{% block content %}
+<div class="hero"><h1>{{ title }}</h1>
+<p>These are the good ones — authorised carriers with matching cargo. Ready to call.</p>
+<p class="next">What to do: tap a name, MC, DOT or phone number to copy it, then call. Tap View to see the carrier's full details. Tap the ★ star to save a carrier to Saved MCs.</p>
+<p class="muted">{% if pages > 1 %}Showing {{ rows|length }} of {{ total }} carriers — page {{ page }} of {{ pages }}.{% else %}Showing {{ rows|length }} carriers.{% endif %}</p></div>
+
+<div class="card">
+  <form method="get" id="qualified-filter">
+  {% if f.scan_id %}<input type="hidden" name="scan_id" value="{{ f.scan_id }}">
+  <p class="notice">Showing carriers from scan {{ f.scan_id }} — <a href="{{ url_for('history') }}">back to Scan History</a> · <a href="{{ request.path }}">show all</a></p>{% endif %}
+  <div class="form-row">
+    <div><label>Search — name, MC, phone or city</label><input type="text" name="q" value="{{ f.q }}" placeholder="Name, MC, phone, city"></div>
+    <div><label>State — where the carrier is based</label>
+      <select name="state"><option value="">All states</option>
+      {% for s in states %}<option value="{{ s }}" {% if f.state==s %}selected{% endif %}>{{ s }}</option>{% endfor %}
+      </select>
+    </div>
+    <div><label>Cargo — what the truck hauls</label>
+      <select name="cargo">
+        <option value="">All cargo</option>
+        <option value="general" {% if f.cargo=='general' %}selected{% endif %}>General Freight</option>
+        <option value="fresh" {% if f.cargo=='fresh' %}selected{% endif %}>Fresh Produce</option>
+        <option value="reefer" {% if f.cargo=='reefer' %}selected{% endif %}>Refrigerated Food</option>
+      </select>
+    </div>
+    <div><label>Sort by</label>
+      <select name="sort">
+        <option value="mc" {% if f.sort=='mc' %}selected{% endif %}>MC number</option>
+        <option value="name" {% if f.sort=='name' %}selected{% endif %}>Name</option>
+        <option value="state" {% if f.sort=='state' %}selected{% endif %}>State</option>
+        <option value="pu" {% if f.sort=='pu' %}selected{% endif %}>Power units</option>
+      </select>
+    </div>
+    <div><label>&nbsp;</label><label class="checkbox"><input type="checkbox" name="starred" value="1" {% if f.starred %}checked{% endif %}> Starred only</label></div>
+    <div><label>&nbsp;</label><button class="btn" type="submit">Filter</button></div>
+    <div><label>&nbsp;</label><a class="btn secondary" href="{{ export_url }}">Export CSV ({{ total }} carriers)</a></div>
+  </div>
+  <div class="commodity-filter">
+    <span class="commodity-label">Commodities — pick any (carriers hauling any of them show up)</span>
+    <div class="chip-select">
+      {% for c in commodities %}
+      <label class="chip-check {% if c in f.commodities %}on{% endif %}">
+        <input type="checkbox" name="commodity" value="{{ c }}" {% if c in f.commodities %}checked{% endif %}>
+        <span>{{ c }}{% if commodity_trucks and commodity_trucks.get(c) %} — {{ commodity_trucks[c] }}{% endif %}</span>
+      </label>
+      {% endfor %}
+    </div>
+    <p class="selected-line">
+      <button type="button" class="btn small secondary" id="btn-select-all-commodities">Select All</button>
+      {% if f.commodities %}Selected:
+      {% for c in f.commodities %}<span class="chip">{{ c }}</span>{% endfor %}
+      <button type="button" class="btn small secondary" id="btn-clear-commodities">Clear all</button>
+      {% endif %}
+    </p>
+  </div>
+  </form>
+</div>
+
+<div class="card"><div class="table-wrap"><table>
+  <thead><tr><th>MC</th><th>Carrier</th><th>State</th><th>Phone</th><th>PU</th><th>Cargo</th><th>Calls</th><th>Actions</th></tr></thead>
+  <tbody>
+  {% for r in rows %}
+    <tr>
+      <td><b><button class="phone-copy ok-green" data-copy="{{ r.mc_number }}" title="Tap to copy">MC-{{ r.mc_number }}</button></b><br><span class="muted">{% if r.usdot_number %}<button class="phone-copy" data-copy="{{ r.usdot_number }}" title="Tap to copy">USDOT {{ r.usdot_number }}</button>{% endif %}</span></td>
+      <td><b><button class="phone-copy" data-copy="{{ r.legal_name }}" title="Tap to copy">{{ r.legal_name }}</button></b>{% if r.dba_name %}<br><span class="muted">DBA: {{ r.dba_name }}</span>{% endif %}<br><span class="muted">{{ r.city }}, {{ r.state }}</span></td>
+      <td>{{ r.state }}</td>
+      <td><button class="phone-copy" data-phone="{{ r.phone }}" title="Tap to copy">{{ r.phone }}</button></td>
+      <td>{{ r.power_units }}</td>
+      <td>{% for c in r.cargo_carried %}<span class="chip">{{ c }}</span>{% endfor %}</td>
+      <td>
+        <span class="calldot {{ r.call_status }}"></span>
+        <span id="calls-{{ r.id }}">Calls: {{ r.calls }}</span><br>
+        <select class="call-select" data-carrier-id="{{ r.id }}">
+          <option value="none" {% if r.call_status=='none' %}selected{% endif %}>No status</option>
+          <option value="call" {% if r.call_status=='call' %}selected{% endif %}>Call</option>
+          <option value="callback" {% if r.call_status=='callback' %}selected{% endif %}>Call Back</option>
+          <option value="dnc" {% if r.call_status=='dnc' %}selected{% endif %}>Do Not Call</option>
+        </select>
+      </td>
+      <td>
+        <a class="btn secondary" href="{{ url_for('carrier_search', q=r.mc_number, type='mc') }}">View</a>
+        <button class="star star-toggle {% if r.starred %}on{% endif %}" data-carrier-id="{{ r.id }}" title="Star / save">★</button>
+      </td>
+    </tr>
+  {% else %}
+    <tr><td colspan="8" class="empty">No carriers here yet.</td></tr>
+  {% endfor %}
+  </tbody>
+</table></div>
+{% if pages > 1 %}
+<div class="pagination">
+  {% if prev_url %}<a class="btn secondary" href="{{ prev_url }}">← Previous</a>{% endif %}
+  <span class="muted">Page {{ page }} of {{ pages }}</span>
+  {% if next_url %}<a class="btn secondary" href="{{ next_url }}">Next →</a>{% endif %}
+</div>
+{% endif %}
+{% if not rows %}
+<div class="empty-state">
+  <h3>No carriers here yet</h3>
+  <p>Run a scan on the MC Scanner page, or a Motus run — the good carriers will show up here, ready to call.</p>
+  <a class="btn" href="{{ url_for('dashboard') }}">Go to MC Scanner</a>
+  <a class="btn secondary" href="{{ url_for('carrier_search') }}">Search a carrier</a>
+</div>
+{% endif %}
+</div>
+
+<script src="{{ url_for('static', filename='qualified.js') }}"></script>
+{% endblock %}

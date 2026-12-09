@@ -1,0 +1,63 @@
+{% extends "base.html" %}
+{% block title %}{{ title }}{% endblock %}
+{% block content %}
+<div class="hero"><h1>{{ title }}</h1>
+<p>Paste USDOT numbers from a Motus register or AuthHist listing — each one is checked live against SAFER, the same way a scan checks MCs.</p>
+<p class="next">What to do: paste the numbers below and press Search. The good ones will appear on the Qualified page.</p>
+<div class="steps">
+  <div class="step"><b class="num">1</b> Paste USDOT numbers</div>
+  <div class="step"><b class="num">2</b> Press Search</div>
+  <div class="step"><b class="num">3</b> Open the Qualified page to call them</div>
+</div></div>
+
+<div id="motus-config" data-status-url="{{ url_for('api_motus_status') }}?kind={{ kind }}" data-stop-url="{{ url_for('api_motus_stop') }}" hidden></div>
+<div class="card">
+  <form method="post">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <label>Paste USDOT numbers — one per line, or comma / space separated</label>
+    <textarea name="usdots" rows="6" placeholder="4218222&#10;4236233&#10;..."></textarea>
+    <div class="field-hint">Tip: most brand-new applications will still be pending / not authorised — that is normal.</div>
+    <div class="mt-14">
+      <button class="btn" type="submit" {% if running %}disabled{% endif %}>Search</button>
+      <button class="btn secondary" type="button" id="btn-stop-motus" {% if not running %}disabled{% endif %}>Stop</button>
+    </div>
+  </form>
+</div>
+
+<div class="grid cols-4 mb-18">
+  <div class="stat"><div class="label">Checked</div><div class="value" id="m-checked">0</div><div class="hint">numbers looked up so far</div></div>
+  <div class="stat"><div class="label">Qualified</div><div class="value green" id="m-qualified">0</div><div class="hint">good ones, ready to call</div></div>
+  <div class="stat"><div class="label">Errors</div><div class="value red" id="m-errors">0</div><div class="hint">checks that failed</div></div>
+  <div class="stat"><div class="label">Status</div><div class="value" id="m-status">Idle</div><div class="hint">running or finished</div></div>
+</div>
+
+<div class="card">
+  <h2>Live Log — Showing latest 25</h2>
+  <div class="table-wrap"><table>
+    <thead><tr><th>MC</th><th>Status</th><th>Entity</th><th>PU</th><th>Cargo</th><th>Checked At</th><th>Note</th></tr></thead>
+    <tbody id="log-body">
+      {% for r in log %}
+      <tr><td>MC-{{ r.mc_number }}</td><td>{{ r.status }}</td><td>{{ r.entity }}</td><td>{{ r.power_units }}</td><td>{{ r.cargo }}</td><td>{{ r.checked_at }}</td><td>{{ r.note }}</td></tr>
+      {% else %}
+      <tr><td colspan="7" class="empty">No checks yet — paste USDOT numbers above and press Search.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table></div>
+</div>
+
+<div class="card">
+  <h2>Recent runs</h2>
+  <div class="table-wrap"><table>
+    <thead><tr><th>Date</th><th>Label</th><th>Total</th><th>Checked</th><th>Qualified</th><th>Errors</th><th>Status</th></tr></thead>
+    <tbody>
+    {% for r in runs %}
+      <tr><td>{{ r.created_at }}</td><td>{{ r.label }}</td><td>{{ r.total }}</td><td>{{ r.checked }}</td><td>{{ r.qualified }}</td><td>{{ r.errors }}</td><td>{{ r.status }}</td></tr>
+    {% else %}
+      <tr><td colspan="7" class="empty">No runs yet — your first Motus run will show up here.</td></tr>
+    {% endfor %}
+    </tbody>
+  </table></div>
+</div>
+
+<script src="{{ url_for('static', filename='motus.js') }}"></script>
+{% endblock %}

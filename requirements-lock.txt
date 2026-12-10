@@ -1,0 +1,25 @@
+# Pinned transitive lockfile (L3, 2026-12-10). Generated from a clean
+# virtualenv: `pip install -r requirements.txt && pip freeze`.
+# Re-generate the same way after any dependency change, then re-run
+# `pip-audit -r requirements-lock.txt`. Deploy still installs from
+# requirements.txt; this file is the audited, reproducible record.
+beautifulsoup4==4.12.3
+blinker==1.9.0
+certifi==2026.11.20
+cffi==2.1.1
+charset-normalizer==3.5.3
+click==8.5.1
+cryptography==50.0.2
+Flask==3.1.3
+gunicorn==22.0.0
+idna==3.21
+itsdangerous==2.2.0
+Jinja2==3.1.6
+MarkupSafe==3.0.4
+packaging==26.4
+pycparser==3.12
+PyOTP==2.12.1
+requests==2.33.0
+soupsieve==4.1.4
+urllib3==2.8.0
+Werkzeug==3.1.9

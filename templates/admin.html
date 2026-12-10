@@ -6,6 +6,7 @@
 
 <div class="card">
   <h2>Two-Factor Authentication</h2>
+  <p class="muted">TOTP secret encryption: {% if totp_key_status == 'ok' %}<b>ON</b> — new secrets are encrypted.{% else %}<b>OFF ({{ totp_key_status }})</b> — set a valid ROAD_TOTP_KEY in the Render dashboard so new 2FA secrets are encrypted, not stored as plaintext.{% endif %}</p>
   {% if totp_enabled %}
     <p><b>2FA is ON</b> for your admin account — sign-in asks for your password and a 6-digit code from your authenticator app.</p>
     <form method="post" action="{{ url_for('admin_2fa_disable') }}">
@@ -17,8 +18,13 @@
     </form>
   {% elif totp_pending %}
     <p><b>Setup started.</b> Add this account to your authenticator app (Google Authenticator, Authy, or similar) — type the secret in by hand, or paste the setup link:</p>
-    <p>Secret: <code>{{ totp_pending }}</code></p>
+    {% if totp_pending_secret %}
+    <p>Secret: <code>{{ totp_pending_secret }}</code></p>
     <p>Setup link: <code class="break-all">{{ totp_uri }}</code></p>
+    <p class="muted">The secret is shown in full only this once — reload this page and it will be hidden. The setup itself stays open for 10 minutes.</p>
+    {% else %}
+    <p class="muted">The secret was already shown once and is now hidden. You can still confirm setup below with a code from your authenticator app — or cancel and start setup again to see the secret once more.</p>
+    {% endif %}
     <form method="post" action="{{ url_for('admin_2fa_confirm') }}">
       <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
       <div class="form-row">
@@ -113,12 +119,12 @@
 <div class="card">
   <h2>Password Reset Requests</h2>
   <div class="table-wrap"><table>
-    <thead><tr><th>User</th><th>Code</th><th>Requested</th><th>Expires</th><th>Used</th></tr></thead>
+    <thead><tr><th>User</th><th>Reset code</th><th>Requested</th><th>Expires</th><th>Used</th></tr></thead>
     <tbody>
     {% for r in resets %}
       <tr>
         <td>{{ r.username }} ({{ r.email }})</td>
-        <td><b>{{ r.code if not r.used else '— used —' }}</b></td>
+        <td>{% if not r.used %}<form method="post" action="{{ url_for('admin_reset_code') }}" class="flex-gap-6"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><input type="hidden" name="reset_id" value="{{ r.id }}"><button class="btn small" type="submit">Generate code</button></form>{% else %}— used —{% endif %}</td>
         <td>{{ r.created_at }}</td><td>{{ r.expires_at }}</td><td>{{ 'Yes' if r.used else 'No' }}</td>
       </tr>
     {% else %}
@@ -126,7 +132,7 @@
     {% endfor %}
     </tbody>
   </table></div>
-  <p class="muted">Relay the one-time code to the user — they enter it on the Reset Password page. When someone asks for a reset code, it will show up here.</p>
+  <p class="muted">Press Generate code on a request — the one-time code is shown to you once, then relay it to the user; they enter it on the Reset Password page. Codes are stored hashed only and are never shown on this page again. Generating a new code replaces any earlier live code for that user.</p>
 </div>
 
 <div class="card">

@@ -75,7 +75,7 @@
           <input type="password" name="password" placeholder="Your password" required>
           <button class="pw-toggle" type="button" aria-label="Show password">Show</button>
         </div>
-        <label class="checkbox mt-12"><input type="checkbox" name="remember" value="1" checked> Remember me</label>
+        <label class="checkbox mt-12"><input type="checkbox" name="remember" value="1"> Remember me</label>
         <div class="mt-16"><button class="btn w-full" type="submit">Sign In</button></div>
       </form>
       <p class="text-center mt-10"><a href="{{ url_for('forgot') }}">Forgot password?</a></p>
@@ -95,7 +95,11 @@
           <input type="password" name="password" placeholder="At least 8 characters" required minlength="8">
           <button class="pw-toggle" type="button" aria-label="Show password">Show</button>
         </div>
-        <label class="checkbox mt-12"><input type="checkbox" name="remember" value="1" checked> Remember me</label>
+        {% if invite_required %}
+        <label>Invite code</label>
+        <input type="text" name="invite_code" placeholder="Invite code from the site owner" required autocomplete="off">
+        {% endif %}
+        <label class="checkbox mt-12"><input type="checkbox" name="remember" value="1"> Remember me</label>
         <div class="mt-16"><button class="btn w-full" type="submit">Create Account</button></div>
       </form>
       {% if email_auth_enabled %}<p class="muted text-center mt-12">We will email a 6-digit code to verify your email before your account is created.</p>{% else %}<p class="muted text-center mt-12">Your account is created right away — no email code needed.</p>{% endif %}

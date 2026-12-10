@@ -1,0 +1,38 @@
+--- a/app.py	2026-12-10 00:55:02.424997745 +0000
++++ b/app.py	2026-12-10 00:55:14.420436207 +0000
+@@ -639,7 +639,12 @@
+     (legacy fallback — see the startup warning below)."""
+     f = _totp_fernet()
+     if f is None:
+-        return plaintext
++        # FAIL-CLOSED: no silent plaintext fallback once the startup
++        # check above is live (unreachable in production then, but
++        # defence in depth if the key is removed mid-process).
++        raise RuntimeError(
++            "TOTP encryption is not configured -- refusing to store a"
++            " plaintext secret. Set ROAD_TOTP_KEY.")
+     return _TOTP_ENC_PREFIX + f.encrypt(plaintext.encode()).decode()
+ 
+ 
+@@ -695,10 +700,17 @@
+ # (Runs once at import; _totp_key_status() is the same check on demand.)
+ _totp_status, _totp_status_detail = _totp_key_status()
+ if _totp_status != "ok":
+-    print("WARNING: TOTP secrets will be stored as PLAINTEXT (%s). Set a"
+-          " valid ROAD_TOTP_KEY (base64 32-byte Fernet key) in the Render"
+-          " dashboard to encrypt them at rest."
+-          % _totp_status_detail, flush=True)
++    # FAIL-CLOSED (M2, prepared 2026-12-10 -- DO NOT APPLY until Zack
++    # confirms a valid ROAD_TOTP_KEY is set in the Render dashboard):
++    # refuse to start rather than ever storing a TOTP secret in
++    # plaintext. A bad/missing key after this lands takes the site
++    # down, so apply only after the dashboard value is verified
++    # (Admin page shows "TOTP secret encryption: ON").
++    raise SystemExit(
++        "Refusing to start: ROAD_TOTP_KEY is %s (%s). Set a valid"
++        " base64 32-byte Fernet key in the Render dashboard -- TOTP"
++        " secrets must never be stored as plaintext."
++        % (_totp_status, _totp_status_detail))
+ 
+ 
+ # --- email OTP login -------------------------------------------------------

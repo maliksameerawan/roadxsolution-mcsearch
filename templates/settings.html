@@ -70,7 +70,10 @@
   <p><a class="btn secondary" href="{{ url_for('export_data') }}">Export My Data</a></p>
   <form method="post" action="{{ url_for('delete_account') }}" id="delete-account-form">
     <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-    <button class="btn danger" type="submit">Delete My Account</button>
+    <div class="form-row">
+      <div><label>Current password (to confirm deletion)</label><input type="password" name="password" placeholder="Your current password" required autocomplete="current-password"></div>
+      <div><button class="btn danger" type="submit">Delete My Account</button></div>
+    </div>
   </form>
 </div>
 <script src="{{ url_for('static', filename='settings.js') }}"></script>

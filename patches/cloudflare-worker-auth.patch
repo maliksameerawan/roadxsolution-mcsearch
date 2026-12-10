@@ -1,0 +1,87 @@
+--- a/cloudflare-worker.js	2026-12-10 00:55:02.429804359 +0000
++++ b/cloudflare-worker.js	2026-12-10 00:55:14.420752793 +0000
+@@ -39,12 +39,23 @@
+ };
+ 
+ export default {
+-  async fetch(request) {
++  async fetch(request, env) {
+     const url = new URL(request.url);
+     // Only the SAFER snapshot endpoint, only GET — nothing else.
+     if (request.method !== "GET" || url.pathname !== "/query.asp") {
+       return new Response("Not found", { status: 404 });
+     }
++    // L6: shared-secret auth -- the Worker only answers the app.
++    // ROAD_RELAY_SECRET is set as a Worker secret (wrangler secret put
++    // ROAD_RELAY_SECRET) AND as ROAD_RELAY_SECRET in the Render
++    // dashboard. Same value on both sides; rotate by changing both.
++    // A request without the header, or with the wrong secret, is 403.
++    // (Without this, anyone who finds the *.workers.dev URL can use
++    // the relay as a free SAFER proxy and burn the 100k req/day quota.)
++    if (!env.ROAD_RELAY_SECRET ||
++        request.headers.get("X-Roadx-Relay-Secret") !== env.ROAD_RELAY_SECRET) {
++      return new Response("Forbidden", { status: 403 });
++    }
+     const resp = await fetch(UPSTREAM + url.pathname + url.search, {
+       headers: HEADERS,
+     });
+--- a/safer.py	2026-12-10 00:55:02.427997745 +0000
++++ b/safer.py	2026-12-10 00:55:14.421266765 +0000
+@@ -229,6 +229,19 @@
+     per call so tests can set it without reimporting."""
+     return os.environ.get("ROAD_SAFER_RELAY_URL", "").strip().rstrip("/")
+ 
++
++def _relay_headers():
++    """Headers for a relay request: the normal browser headers plus the
++    shared secret the Worker checks (L6). The secret comes from
++    ROAD_RELAY_SECRET in the Render dashboard -- never committed.
++    When unset, no header is sent (the Worker then 403s, so a missing
++    secret fails closed on the relay path, never open)."""
++    headers = dict(HEADERS)
++    secret = (os.environ.get("ROAD_RELAY_SECRET") or "").strip()
++    if secret:
++        headers["X-Roadx-Relay-Secret"] = secret
++    return headers
++
+ # --- SAFER snapshot cache (single / bulk searches only) -------------------
+ # A repeat search for the same MC/USDOT hits this in-memory cache instead
+ # of SAFER: a cached repeat answers in ~10 ms instead of ~2-3 s.
+@@ -516,15 +529,17 @@
+         if remaining <= 0:
+             break
+         req_proxies = None
++        req_headers = HEADERS
+         url = SAFER_URL
+         if proxy == _RELAY_SENTINEL:
+             # Relay: same path+query, different egress IP, no proxy.
+             url = _safer_relay_url() + "/query.asp"
++            req_headers = _relay_headers()
+         elif proxy:
+             req_proxies = {"http": proxy, "https": proxy}
+         resp, err, timed_out = _request_with_deadline(
+             lambda _rp=req_proxies, _u=url: requests.get(
+-                _u, params=params, headers=HEADERS,
++                _u, params=params, headers=req_headers,
+                 timeout=(SAFER_CONNECT_TIMEOUT, SAFER_READ_TIMEOUT),
+                 proxies=_rp),
+             deadline=min(SAFER_ATTEMPT_DEADLINE, remaining))
+@@ -1053,15 +1068,17 @@
+         if remaining <= 0:
+             break
+         req_proxies = None
++        req_headers = HEADERS
+         url = SAFER_URL
+         if proxy == _RELAY_SENTINEL:
+             # Relay: same path+query, different egress IP, no proxy.
+             url = _safer_relay_url() + "/query.asp"
++            req_headers = _relay_headers()
+         elif proxy:
+             req_proxies = {"http": proxy, "https": proxy}
+         resp, err, timed_out = _request_with_deadline(
+             lambda _rp=req_proxies, _u=url: requests.get(
+-                _u, params=params, headers=HEADERS,
++                _u, params=params, headers=req_headers,
+                 timeout=(SAFER_CONNECT_TIMEOUT, SAFER_READ_TIMEOUT),
+                 proxies=_rp),
+             deadline=min(SAFER_ATTEMPT_DEADLINE, remaining))

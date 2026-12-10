@@ -84,7 +84,10 @@ app.config["SESSION_COOKIE_SECURE"] = \
     os.environ.get("SESSION_COOKIE_SECURE", "1") == "1"
 app.config["PERMANENT_SESSION_LIFETIME"] = timedelta(days=30)
 # M7: reject oversized request bodies outright.
-app.config["MAX_CONTENT_LENGTH"] = 10 * 1024 * 1024
+# L7 (2026-12-10): lowered 10 MB -> 2 MB. Every upload this app
+# accepts is a small form/JSON body (notes, settings, scan params);
+# nothing legitimate needs more, and a smaller cap bounds abuse.
+app.config["MAX_CONTENT_LENGTH"] = 2 * 1024 * 1024
 # M8: client IP behind Render's edge — read this before touching it.
 #
 # The request path on Render is: client -> Cloudflare -> Render proxy
@@ -217,6 +220,25 @@ BLOCKED_MESSAGE = ("Your access has been blocked by the owner. Contact "
 DEMO_SCAN_LIMIT = 10000
 DEMO_SCAN_LIMIT_MESSAGE = ("Demo allows at most 10,000 MC numbers per scan;"
                            " ask the owner for Lifetime for larger scans.")
+# H2 (2026-12-10): Demo daily scan quotas — a Demo account can burn at
+# most 10,000 MCs and 500 Motus USDOTs per calendar day in total, across
+# all its scans/runs. Lifetime/admin have no daily quota. The counts come
+# from the scans/motus_runs rows started today (sum of `total`), so a
+# resume costs nothing extra — its MCs were counted when it started.
+DEMO_DAILY_SCAN_MC = 10000
+DEMO_DAILY_SCAN_MC_MESSAGE = ("Demo allows at most 10,000 MC numbers per day;"
+                              " ask the owner for Lifetime for larger scans.")
+DEMO_DAILY_MOTUS = 500
+DEMO_DAILY_MOTUS_MESSAGE = ("Demo allows at most 500 USDOTs per day in Motus;"
+                            " ask the owner for Lifetime for larger runs.")
+# H2 (2026-12-10): admin-issued invite code for public signup. Active
+# only when ROAD_SIGNUP_INVITE_CODE is set in the Render dashboard —
+# the admin creates the code and shares it with the person (same
+# out-of-band pattern as the admin-generated demo password). When unset,
+# signup stays open but the Demo daily quotas above still bound abuse.
+# CAPTCHA was NOT added: it needs a third-party site/secret key pair
+# (reCAPTCHA/hCaptcha) that only Zack can create — blocked pending that
+# key. The invite code + quotas are the implemented gate instead.
 
 
 # Timing-oracle guard for login: check_password_hash runs even when no
@@ -234,6 +256,128 @@ def _demo_scan_too_big(user, start_mc, end_mc):
     if user["is_admin"] or user["plan"] != "Demo":
         return False
     return end_mc - start_mc + 1 > DEMO_SCAN_LIMIT
+
+
+def _invite_required():
+    """True when an admin-issued invite code gates public signup."""
+    return bool((os.environ.get("ROAD_SIGNUP_INVITE_CODE") or "").strip())
+
+
+def _invite_valid(submitted):
+    """Constant-time check of a submitted invite code (empty code is
+    never valid, and no code is valid when the gate is off)."""
+    expected = (os.environ.get("ROAD_SIGNUP_INVITE_CODE") or "").strip()
+    if not expected:
+        return False
+    return hmac.compare_digest(str(submitted or ""), expected)
+
+
+def _demo_daily_scan_used(user_id):
+    """MCs a Demo user has started scanning today (sum of `total` on
+    scans whose started_at is today, local server date)."""
+    conn = store.connect()
+    try:
+        row = conn.execute(
+            "SELECT COALESCE(SUM(total), 0) FROM scans WHERE user_id=?"
+            " AND substr(started_at, 1, 10)=?",
+            (user_id, now_str()[:10])).fetchone()
+        return row[0] or 0
+    finally:
+        conn.close()
+
+
+def _demo_daily_motus_used(user_id):
+    """USDOTs a Demo user has started in Motus runs today."""
+    conn = store.connect()
+    try:
+        row = conn.execute(
+            "SELECT COALESCE(SUM(total), 0) FROM motus_runs WHERE user_id=?"
+            " AND substr(created_at, 1, 10)=?",
+            (user_id, now_str()[:10])).fetchone()
+        return row[0] or 0
+    finally:
+        conn.close()
+
+
+def _csv_safe(value):
+    """L4 (2026-12-10): CSV formula-injection guard. A cell whose text
+    starts (after whitespace) with = + - or @ is prefixed with a single
+    quote so Excel/Sheets treat it as text, never as a formula."""
+    text = "" if value is None else str(value)
+    if text.lstrip()[:1] in ("=", "+", "-", "@"):
+        return "'" + text
+    return text
+
+
+def _user_rate_limited(user_id, name, limit, window):
+    """L7: per-user rate limit for an authenticated action, sharing the
+    SQLite-backed _rate_limited helper (same counters as login/scan)."""
+    return _rate_limited((name, user_id), limit, window)
+
+
+def _totp_pending_set(user_id, secret):
+    """L2 (2026-12-10): hold an unconfirmed TOTP secret server-side in
+    the totp_pending_secrets row (keyed by user id, 10-minute life),
+    encrypted with _totp_store_secret when ROAD_TOTP_KEY is set. The
+    secret is NEVER put in the session cookie again."""
+    conn = store.connect()
+    try:
+        conn.execute(
+            "INSERT INTO totp_pending_secrets (user_id, secret, created_at,"
+            " shown) VALUES (?,?,?,0)"
+            " ON CONFLICT(user_id) DO UPDATE SET secret=excluded.secret,"
+            " created_at=excluded.created_at, shown=0",
+            (user_id, _totp_store_secret(secret), now_str()))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _totp_pending_get(user_id):
+    """(secret, shown) for a pending TOTP setup, or (None, False) when
+    there is none or it expired (10 minutes). Expired rows are deleted."""
+    conn = store.connect()
+    try:
+        row = conn.execute(
+            "SELECT * FROM totp_pending_secrets WHERE user_id=?",
+            (user_id,)).fetchone()
+        if not row:
+            return (None, False)
+        try:
+            created = datetime.strptime(row["created_at"],
+                                        "%Y-%m-%d %H:%M:%S")
+        except (TypeError, ValueError):
+            created = None
+        if created is None or (datetime.now() - created).total_seconds() > 600:
+            conn.execute("DELETE FROM totp_pending_secrets WHERE user_id=?",
+                         (user_id,))
+            conn.commit()
+            return (None, False)
+        return (_totp_resolve_secret(row["secret"]), bool(row["shown"]))
+    finally:
+        conn.close()
+
+
+def _totp_pending_mark_shown(user_id):
+    """Mark the pending secret as shown once — later Admin page loads
+    mask it instead of displaying it again."""
+    conn = store.connect()
+    try:
+        conn.execute("UPDATE totp_pending_secrets SET shown=1 WHERE user_id=?",
+                     (user_id,))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _totp_pending_clear(user_id):
+    conn = store.connect()
+    try:
+        conn.execute("DELETE FROM totp_pending_secrets WHERE user_id=?",
+                     (user_id,))
+        conn.commit()
+    finally:
+        conn.close()
 
 
 def _access_expiry(user):
@@ -648,11 +792,11 @@ def _send_login_otp_email(to_email, code):
     try:
         with smtplib.SMTP(cfg["host"], cfg["port"], timeout=15) as smtp:
             smtp.ehlo()
-            try:
-                smtp.starttls()
-                smtp.ehlo()
-            except smtplib.SMTPException:
-                pass  # plain SMTP relay (e.g. local) — continue without TLS
+            # M3 (2026-12-10): a STARTTLS failure is fatal — never
+            # send a login/signup code in plaintext. A failure raises
+            # into the outer except, which returns "Could not send ...".
+            smtp.starttls()
+            smtp.ehlo()
             smtp.login(cfg["user"], cfg["password"])
             smtp.send_message(msg)
     except Exception:
@@ -681,11 +825,11 @@ def _send_signup_verify_email(to_email, code):
     try:
         with smtplib.SMTP(cfg["host"], cfg["port"], timeout=15) as smtp:
             smtp.ehlo()
-            try:
-                smtp.starttls()
-                smtp.ehlo()
-            except smtplib.SMTPException:
-                pass  # plain SMTP relay (e.g. local) — continue without TLS
+            # M3 (2026-12-10): a STARTTLS failure is fatal — never
+            # send a login/signup code in plaintext. A failure raises
+            # into the outer except, which returns "Could not send ...".
+            smtp.starttls()
+            smtp.ehlo()
             smtp.login(cfg["user"], cfg["password"])
             smtp.send_message(msg)
     except Exception:
@@ -822,7 +966,8 @@ def _inject_csrf():
     except Exception:
         saved_theme = ""
     return {"csrf_token": _csrf_token, "saved_theme": saved_theme,
-            "email_auth_enabled": _email_auth_enabled()}
+            "email_auth_enabled": _email_auth_enabled(),
+            "invite_required": _invite_required()}
 
 
 @app.before_request
@@ -907,6 +1052,10 @@ def _security_headers(resp):
     # long cache would serve stale CSS/logo after a deploy).
     if request.path.startswith("/static/"):
         resp.headers["Cache-Control"] = "public, max-age=3600"
+    else:
+        # L5 (2026-12-10): dynamic pages carry per-user data — never let
+        # a shared cache store them, and never let a browser reuse them.
+        resp.headers["Cache-Control"] = "private, no-store"
     return resp
 
 
@@ -2142,6 +2291,13 @@ def login():
                     # never reach the code-send step (it would burn a
                     # code send on an address that cannot receive it).
                     error = "Enter a valid email address."
+                elif _invite_required() and not _invite_valid(
+                        request.form.get("invite_code")):
+                    # H2 (2026-12-10): invite gate — checked before any
+                    # DB lookup or code send, on both the kill-switch
+                    # paths below. Admin manual creation bypasses it.
+                    error = ("A valid invite code is required to sign up. "
+                             "Ask the site owner for one.")
                 elif len(password) > 128:
                     error = "Password must be at most 128 characters."
                 elif conn.execute("SELECT email FROM closed_demos WHERE email=?",
@@ -2223,9 +2379,10 @@ def login():
                     # demo trial (plan 'Demo'); only the admin can
                     # give Lifetime access.
                     if _rate_limited(("signup-verify-request", email),
-                                     OTP_MAX_REQUESTS, OTP_REQUEST_WINDOW):
-                        error = ("Too many code requests for this email. "
-                                 "Try again later.")
+                                     OTP_MAX_REQUESTS, OTP_REQUEST_WINDOW) or \
+                            _rate_limited(("signup-verify-request-ip",
+                                           request.remote_addr), 20, 3600):
+                        error = ("Too many code requests. Try again later.")
                         return render_template("login.html", error=error), 429
                     code = "%06d" % secrets.randbelow(1000000)
                     expires = (datetime.now()
@@ -2423,11 +2580,13 @@ def login_otp_request():
     session.pop("totp_remember", None)
     ident = (request.form.get("identifier") or "").strip()
     email_key = ident.lower()
-    # 5 OTP requests per email per 15 minutes.
+    # M5 (2026-12-10): 5 OTP requests per email per 15 minutes,
+    # plus 20/hour per IP so one address cannot spray many emails.
     if _rate_limited(("otp-request", email_key), OTP_MAX_REQUESTS,
-                     OTP_REQUEST_WINDOW):
-        return render_template("login.html", error="Too many code requests "
-                               "for this email. Try again later.",
+                     OTP_REQUEST_WINDOW) or \
+            _rate_limited(("otp-request-ip", request.remote_addr), 20, 3600):
+        return render_template("login.html", error="Too many code requests. "
+                               "Try again later.",
                                otp_request=True), 429
     message = ("If an account exists for that email/username, a 6-digit "
                "login code was sent to the registered email. It expires "
@@ -2768,10 +2927,12 @@ def signup_verify_resend():
     session.pop("totp_remember", None)
     email = (request.form.get("email") or "").strip().lower()[:254]
     if _rate_limited(("signup-verify-request", email),
-                     OTP_MAX_REQUESTS, OTP_REQUEST_WINDOW):
+                     OTP_MAX_REQUESTS, OTP_REQUEST_WINDOW) or \
+            _rate_limited(("signup-verify-request-ip",
+                           request.remote_addr), 20, 3600):
         return render_template(
             "login.html",
-            error="Too many code requests for this email. Try again later.",
+            error="Too many code requests. Try again later.",
             signup_verify=True, signup_email=email), 429
     conn = store.connect()
     try:
@@ -2849,8 +3010,12 @@ def logout():
 
 @app.route("/forgot", methods=["GET", "POST"])
 def forgot():
-    """Request a password reset. The admin sees the one-time code in the
-    Admin page and relays it to the user."""
+    """Request a password reset (H1, 2026-12-10: codes are stored
+    HASHED only — the admin can no longer read a live code off the Admin
+    page). The request is listed on the Admin page (user, time, expiry);
+    the admin presses "Generate code" there, a fresh code is created and
+    shown to the admin ONCE in a flash message, and the admin relays it
+    to the user. The user then enters it on the Reset Password page."""
     message = ""
     error = ""
     if request.method == "POST":
@@ -2859,8 +3024,9 @@ def forgot():
         # email) so the admin's Password Reset Requests list cannot be
         # flooded. Applied before the lookup — never reveal whether the
         # email has an account.
-        if _rate_limited(("forgot", email), 5, 900):
-            error = "Too many reset requests for this email. Try again later."
+        if _rate_limited(("forgot", email), 5, 900) or \
+                _rate_limited(("forgot-ip", request.remote_addr), 20, 3600):
+            error = "Too many reset requests. Try again later."
             return render_template("forgot.html", message=message, error=error), 429
         conn = store.connect()
         try:
@@ -2871,18 +3037,26 @@ def forgot():
                 # as the OTP / signup-code flows).
                 conn.execute("UPDATE password_resets SET used=1"
                              " WHERE user_id=? AND used=0", (user["id"],))
+                # H1: the code is hashed at once (same pattern as
+                # login OTP / signup codes) and the plaintext is never
+                # stored, logged, or displayed. Nobody can read this
+                # code back — the admin generates a fresh, shown-once
+                # code for the request instead (see /admin/reset-code).
                 code = "%06d" % secrets.randbelow(1000000)
                 expires = (datetime.now() + timedelta(minutes=15)).strftime("%Y-%m-%d %H:%M:%S")
                 conn.execute(
-                    "INSERT INTO password_resets (user_id, code, created_at, expires_at)"
-                    " VALUES (?,?,?,?)", (user["id"], code, now_str(), expires))
+                    "INSERT INTO password_resets (user_id, code_hash,"
+                    " created_at, expires_at)"
+                    " VALUES (?,?,?,?)",
+                    (user["id"], generate_password_hash(code), now_str(),
+                     expires))
                 conn.commit()
             # L2: the same message either way — never reveal whether the
             # email has an account.
             message = ("If an account exists for that email, a reset was requested. "
-                       "Ask the site admin for your one-time code "
-                       "(Admin → Password Reset Requests), then use it on the "
-                       "Reset Password page. The code expires in 15 minutes.")
+                       "Ask the site admin to generate your one-time code, "
+                       "then use it on the Reset Password page. "
+                       "The code expires in 15 minutes.")
         finally:
             conn.close()
     return render_template("forgot.html", message=message, error=error)
@@ -2896,19 +3070,26 @@ def reset_password():
         email = (request.form.get("email") or "").strip().lower()[:254]
         code = (request.form.get("code") or "").strip()
         password = request.form.get("password") or ""
-        # H2: reset-code guesses are rate-limited per email (5 per 15 min).
-        if _rate_limited(("reset", email), 5, 900):
-            error = "Too many attempts for this email. Try again later."
+        # H2/M5: reset-code guesses are rate-limited per email
+        # (5 per 15 min) and per IP (20/hour).
+        if _rate_limited(("reset", email), 5, 900) or \
+                _rate_limited(("reset-ip", request.remote_addr), 20, 3600):
+            error = "Too many attempts. Try again later."
             return render_template("reset.html", error=error, done=done), 429
         conn = store.connect()
         try:
             user = conn.execute("SELECT * FROM users WHERE email=?", (email,)).fetchone()
             row = None
             if user:
+                # H1: fetch the newest live reset row and compare the
+                # submitted code against its HASH — the plaintext code
+                # is never stored, so it can never be read back or
+                # matched in SQL.
                 row = conn.execute(
-                    "SELECT * FROM password_resets WHERE user_id=? AND code=? AND used=0"
-                    " ORDER BY id DESC LIMIT 1", (user["id"], code)).fetchone()
-            if not user or not row:
+                    "SELECT * FROM password_resets WHERE user_id=? AND used=0"
+                    " ORDER BY id DESC LIMIT 1", (user["id"],)).fetchone()
+            if not user or not row or not check_password_hash(
+                    row["code_hash"], code):
                 # H2: after 5 failed guesses the live code is invalidated,
                 # so the 6-digit code cannot be brute-forced. The count
                 # lives in SQLite (audit fix 9) — shared across workers.
@@ -2920,6 +3101,7 @@ def reset_password():
                     _reset_fails_clear(email)
                 error = "Invalid email or code."
             elif row["expires_at"] < now_str():
+                _reset_fails_clear(email)
                 error = "That code has expired. Request a new one."
             elif len(password) < MIN_PASSWORD_LEN or len(password) > 128:
                 error = "Password must be %d–128 characters." % MIN_PASSWORD_LEN
@@ -3023,6 +3205,8 @@ def dashboard():
 def api_status():
     user = current_user()
     mark_stale_scans_paused(user["id"])
+    if _user_rate_limited(user["id"], "api-status", 180, 60):
+        return jsonify({"ok": False, "error": "Too many requests — try again later."}), 429
     conn = store.connect()
     try:
         scan = conn.execute(
@@ -3116,6 +3300,12 @@ def api_start_scan():
     if _demo_scan_too_big(user, start_mc, end_mc):
         return jsonify({"ok": False,
                         "error": DEMO_SCAN_LIMIT_MESSAGE}), 403
+    # H2 (2026-12-10): Demo daily quota — 10,000 MCs/day in total.
+    if user["plan"] == "Demo" and not user["is_admin"]:
+        used = _demo_daily_scan_used(user["id"])
+        if used + (end_mc - start_mc + 1) > DEMO_DAILY_SCAN_MC:
+            return jsonify({"ok": False,
+                            "error": DEMO_DAILY_SCAN_MC_MESSAGE}), 403
     # Global scan cap: refuse (503 + clear message) when the server is
     # already running MAX_CONCURRENT_SCANS scans / Motus runs — the
     # slot is held by the background thread until the run ends.
@@ -3167,6 +3357,9 @@ def api_start_scan():
 @login_required
 def api_stop_scan():
     user = current_user()
+    if _user_rate_limited(user["id"], "scan-control", 30, 3600):
+        return jsonify({"ok": False,
+                        "error": "Too many requests — try again later."}), 429
     entry = RUNNING_SCANS.get(user["id"])
     if entry:
         entry["stop"].set()
@@ -3183,6 +3376,9 @@ def api_resume_scan():
     leftover, which mark_stale_scans_paused marks 'Paused'), but both
     are resumable from current_mc."""
     user = current_user()
+    if _user_rate_limited(user["id"], "scan-control", 30, 3600):
+        return jsonify({"ok": False,
+                        "error": "Too many requests — try again later."}), 429
     if user["id"] in RUNNING_SCANS:
         return jsonify({"ok": False, "error": "A scan is already running."}), 400
     expired, _ = _demo_status(user)
@@ -3249,6 +3445,8 @@ def api_resume_scan():
 @login_required
 def api_scan_csv():
     user = current_user()
+    if _user_rate_limited(user["id"], "scan-csv", 30, 3600):
+        return jsonify({"ok": False, "error": "Too many requests — try again later."}), 429
     conn = store.connect()
     try:
         rows = conn.execute(
@@ -3274,9 +3472,13 @@ def _carriers_csv(carriers, filename):
     w = csv.writer(buf)
     w.writerow(["MC", "Legal Name", "Phone Number", "Address", "DBA"])
     for c in carriers:
-        w.writerow(["MC-%s" % c["mc_number"], c.get("legal_name") or "",
-                    c.get("phone") or "", _full_address(c),
-                    c.get("dba_name") or ""])
+        # L4: every cell goes through _csv_safe so a legal name / phone /
+        # address starting with = + - @ cannot become a spreadsheet formula.
+        w.writerow([_csv_safe("MC-%s" % c["mc_number"]),
+                    _csv_safe(c.get("legal_name") or ""),
+                    _csv_safe(c.get("phone") or ""),
+                    _csv_safe(_full_address(c)),
+                    _csv_safe(c.get("dba_name") or "")])
     return Response(buf.getvalue(), mimetype="text/csv",
                     headers={"Content-Disposition": "attachment; filename=%s" % filename})
 
@@ -3422,6 +3624,8 @@ def qualified():
 @login_required
 def api_star(cid):
     user = current_user()
+    if _user_rate_limited(user["id"], "carrier-star", 120, 3600):
+        return jsonify({"ok": False, "error": "Too many requests — try again later."}), 429
     conn = store.connect()
     try:
         row = conn.execute("SELECT * FROM carriers WHERE id=? AND user_id=?",
@@ -3440,6 +3644,8 @@ def api_star(cid):
 @login_required
 def api_call_status(cid):
     user = current_user()
+    if _user_rate_limited(user["id"], "carrier-call", 120, 3600):
+        return jsonify({"ok": False, "error": "Too many requests — try again later."}), 429
     status = (request.json or {}).get("status", "none")
     if status not in ("call", "callback", "dnc", "none"):
         return jsonify({"ok": False}), 400
@@ -3509,6 +3715,12 @@ def _motus_page(kind, title):
         if len(usdots) > 5000:
             flash("At most 5,000 USDOTs per run.")
             return redirect(request.path)
+        # H2 (2026-12-10): Demo daily quota — 500 Motus USDOTs/day total.
+        if user["plan"] == "Demo" and not user["is_admin"]:
+            if _demo_daily_motus_used(user["id"]) + len(usdots) \
+                    > DEMO_DAILY_MOTUS:
+                flash(DEMO_DAILY_MOTUS_MESSAGE)
+                return redirect(request.path)
         # Global scan cap (see api_start_scan): refuse when the server
         # is already running MAX_CONCURRENT_SCANS scans / Motus runs.
         if not _acquire_scan_slot():
@@ -3559,6 +3771,8 @@ def _motus_page(kind, title):
 @login_required
 def api_motus_status():
     user = current_user()
+    if _user_rate_limited(user["id"], "motus-status", 180, 60):
+        return jsonify({"ok": False, "error": "Too many requests — try again later."}), 429
     kind = request.args.get("kind", "motus")
     conn = store.connect()
     try:
@@ -3590,6 +3804,8 @@ def api_motus_status():
 @login_required
 def api_motus_stop():
     user = current_user()
+    if _user_rate_limited(user["id"], "motus-stop", 30, 3600):
+        return jsonify({"ok": False, "error": "Too many requests — try again later."}), 429
     entry = RUNNING_MOTUS.get(user["id"])
     if entry:
         entry["stop"].set()
@@ -3674,6 +3890,10 @@ def saved():
 def notes():
     user = current_user()
     if request.method == "POST":
+        # L7: at most 60 note writes/hour per user.
+        if _user_rate_limited(user["id"], "notes-write", 60, 3600):
+            flash("Too many notes added — try again later.")
+            return redirect(url_for("notes"))
         # M7: sane length caps on free-text fields.
         mc_number = (request.form.get("mc_number") or "").strip()[:20]
         title = (request.form.get("title") or "").strip()[:200]
@@ -4136,6 +4356,15 @@ def settings_page():
     settings = get_settings(user["id"])
     message = ""
     password_changed = False
+    demo_expired, demo_days_left = _demo_status(dict(user))
+    # L7: at most 60 settings writes/hour per user.
+    if request.method == "POST" and _user_rate_limited(
+            user["id"], "settings-write", 60, 3600):
+        return render_template(
+            "settings.html", user=user, settings=settings,
+            message="Too many setting changes — try again later.",
+            demo_expired=demo_expired, demo_days_left=demo_days_left,
+            access_end_date=_format_access_end(_access_expiry(dict(user))))
     if request.method == "POST":
         section = request.form.get("section", "appearance")
         conn = store.connect()
@@ -4197,6 +4426,10 @@ def settings_page():
 @login_required
 def export_data():
     user = current_user()
+    # L7: full data export, at most 10/hour per user.
+    if _user_rate_limited(user["id"], "data-export", 10, 3600):
+        return jsonify({"ok": False,
+                        "error": "Too many exports — try again later."}), 429
     conn = store.connect()
     try:
         data = {}
@@ -4219,6 +4452,12 @@ def delete_account():
         # Same style as the block guard: the admin account cannot be
         # deleted (there would be nobody left to administer the site).
         flash("Admin accounts cannot be deleted.")
+        return redirect(url_for("settings_page"))
+    # M4 (2026-12-10): deleting an account needs the current password —
+    # a stolen session alone must not be able to wipe the account.
+    password = request.form.get("password") or ""
+    if not check_password_hash(user["password_hash"], password):
+        flash("Current password is incorrect — your account was not deleted.")
         return redirect(url_for("settings_page"))
     conn = store.connect()
     try:
@@ -4246,6 +4485,9 @@ def about():
 @app.route("/api/reference")
 @login_required
 def api_reference():
+    if _user_rate_limited(current_user()["id"], "api-reference", 60, 60):
+        return jsonify({"ok": False,
+                        "error": "Too many requests — try again later."}), 429
     # "category" is the primary (first) tag, kept for backward
     # compatibility; "categories" is the full tag list.
     lines = [{"categories": list(tags), "category": tags[0], "line": t}
@@ -4283,8 +4525,12 @@ def admin_page():
             " ORDER BY id").fetchall()
         events = conn.execute(
             "SELECT * FROM login_events ORDER BY id DESC LIMIT 50").fetchall()
+        # H1 (2026-12-10): the code hash is NEVER selected here —
+        # the Admin page lists requests only (user, time, expiry, used).
+        # A live code is created by /admin/reset-code and shown once.
         resets = conn.execute(
-            "SELECT pr.*, u.email, u.username FROM password_resets pr"
+            "SELECT pr.id, pr.user_id, pr.created_at, pr.expires_at,"
+            " pr.used, u.email, u.username FROM password_resets pr"
             " JOIN users u ON u.id=pr.user_id"
             " ORDER BY pr.id DESC LIMIT 20").fetchall()
         audit = conn.execute(
@@ -4297,11 +4543,33 @@ def admin_page():
         # secret lives in the session until the admin confirms it with
         # a code — it is never written to the database unconfirmed.
         totp_enabled = _totp_enabled(user)
-        totp_pending = session.get("totp_pending")
+        # L2 (2026-12-10): the pending secret lives server-side in
+        # totp_pending_secrets, never in the session cookie. The session
+        # holds only a flag. The secret is shown in full only on the
+        # FIRST Admin page load after setup; later loads mask it (the
+        # confirm form still works — the secret is read from the DB).
+        totp_pending = bool(session.get("totp_pending"))
+        totp_pending_secret = None
+        totp_pending_shown = False
         totp_uri = None
-        if totp_pending and pyotp:
-            totp_uri = pyotp.TOTP(totp_pending).provisioning_uri(
-                name=user["email"], issuer_name="RoadxSolution")
+        if totp_pending and not totp_enabled:
+            _secret, _shown = _totp_pending_get(user["id"])
+            if _secret is None:
+                totp_pending = False
+                session.pop("totp_pending", None)
+            elif not _shown:
+                totp_pending_secret = _secret
+                _totp_pending_mark_shown(user["id"])
+            else:
+                totp_pending_shown = True
+            if totp_pending_secret and pyotp:
+                totp_uri = pyotp.TOTP(
+                    totp_pending_secret).provisioning_uri(
+                    name=user["email"], issuer_name="RoadxSolution")
+        # M2: TOTP encryption status for the dashboard check — "ok" only
+        # when a valid ROAD_TOTP_KEY is set; anything else means new
+        # secrets fall back to plaintext (see SECURITY_FIXES_2026-12-10).
+        totp_key_status, _totp_key_detail = _totp_key_status()
         return render_template("admin.html", user=user,
                                users=[dict(r, access_ends=(
                                    "Never" if r["is_admin"]
@@ -4315,6 +4583,9 @@ def admin_page():
                                audit=[dict(r) for r in audit],
                                totp_enabled=totp_enabled,
                                totp_pending=totp_pending,
+                               totp_pending_secret=totp_pending_secret,
+                               totp_pending_shown=totp_pending_shown,
+                               totp_key_status=totp_key_status,
                                totp_uri=totp_uri)
     finally:
         conn.close()
@@ -4608,6 +4879,59 @@ def admin_create_user():
     return redirect(url_for("admin_page"))
 
 
+@app.route("/admin/reset-code", methods=["POST"])
+@admin_required
+def admin_reset_code():
+    """H1 (2026-12-10): generate a fresh one-time reset code for a
+    pending request and show it to the admin ONCE, in a flash message
+    on the redirect. Only the HASH is stored — the code is never
+    written to the database, never rendered on the Admin page, and
+    never shown again. The admin relays it to the user, who enters it
+    on the Reset Password page within 15 minutes. Generating a new
+    code invalidates any earlier live code for that user."""
+    admin = current_user()
+    try:
+        rid = int(request.form.get("reset_id") or "")
+    except (TypeError, ValueError):
+        rid = None
+    if not rid:
+        flash("Select a reset request first.")
+        return redirect(url_for("admin_page"))
+    conn = store.connect()
+    try:
+        row = conn.execute(
+            "SELECT pr.*, u.email, u.username FROM password_resets pr"
+            " JOIN users u ON u.id=pr.user_id WHERE pr.id=?", (rid,)).fetchone()
+        if not row or row["used"]:
+            flash("That reset request is already used.")
+            return redirect(url_for("admin_page"))
+        if row["expires_at"] < now_str():
+            flash("That reset request has expired — ask the user to request"
+                  " a new one from the Forgot Password page.")
+            return redirect(url_for("admin_page"))
+        user_id = row["user_id"]
+        username = row["username"]
+        conn.execute("UPDATE password_resets SET used=1"
+                     " WHERE user_id=? AND used=0", (user_id,))
+        code = "%06d" % secrets.randbelow(1000000)
+        expires = (datetime.now()
+                   + timedelta(minutes=15)).strftime("%Y-%m-%d %H:%M:%S")
+        conn.execute(
+            "INSERT INTO password_resets (user_id, code_hash, created_at,"
+            " expires_at) VALUES (?,?,?,?)",
+            (user_id, generate_password_hash(code), now_str(), expires))
+        conn.commit()
+    finally:
+        conn.close()
+    _log_admin_action(admin["id"], user_id, "admin_reset_code_generated")
+    # Shown once, on this redirect only — the code is never stored or
+    # displayed again (same pattern as the admin-generated demo password).
+    flash("One-time reset code for %s: %s (shown once — share it with"
+          " them now; it expires in 15 minutes)."
+          % (username, code))
+    return redirect(url_for("admin_page"))
+
+
 # ---------------------------------------------------------------- 2FA (TOTP)
 # OPT-IN admin 2FA — Zack's choice (2026-11-21): the admin may turn it
 # on, and it is NEVER enforced. There is deliberately no code path that
@@ -4637,7 +4961,10 @@ def admin_2fa_setup():
     if pyotp is None:
         flash("Two-factor authentication is not available right now.")
         return redirect(url_for("admin_page"))
-    session["totp_pending"] = pyotp.random_base32()
+    # L2: secret goes to the server-side pending row, not the
+    # session cookie. The session holds only the "setup started" flag.
+    _totp_pending_set(admin["id"], pyotp.random_base32())
+    session["totp_pending"] = True
     return redirect(url_for("admin_page"))
 
 
@@ -4652,8 +4979,9 @@ def admin_2fa_confirm():
     if not admin["is_admin"]:
         flash("Only the admin can use two-factor authentication.")
         return redirect(url_for("admin_page"))
-    pending = session.get("totp_pending")
+    pending, _shown = _totp_pending_get(admin["id"])
     if not pending or pyotp is None:
+        session.pop("totp_pending", None)
         flash("Start 2FA setup first.")
         return redirect(url_for("admin_page"))
     code = request.form.get("totp_code") or ""
@@ -4670,6 +4998,7 @@ def admin_2fa_confirm():
         conn.commit()
     finally:
         conn.close()
+    _totp_pending_clear(admin["id"])
     session.pop("totp_pending", None)
     _log_admin_action(admin["id"], admin["id"], "admin_2fa_enabled")
     flash("Two-factor authentication enabled — your next sign-in will"
@@ -4680,8 +5009,9 @@ def admin_2fa_confirm():
 @app.route("/admin/2fa/cancel", methods=["POST"])
 @admin_required
 def admin_2fa_cancel():
-    """Drop an unconfirmed 2FA setup — nothing was stored, so there is
-    nothing to undo."""
+    """Drop an unconfirmed 2FA setup — delete the server-side
+    pending row, so the secret is gone, not just hidden."""
+    _totp_pending_clear(current_user()["id"])
     session.pop("totp_pending", None)
     return redirect(url_for("admin_page"))
 

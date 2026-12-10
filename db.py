@@ -47,7 +47,7 @@ CREATE TABLE IF NOT EXISTS login_events (
 CREATE TABLE IF NOT EXISTS password_resets (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id INTEGER NOT NULL,
-    code TEXT NOT NULL,
+    code_hash TEXT NOT NULL,
     used INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     expires_at TEXT NOT NULL
@@ -234,6 +234,15 @@ CREATE INDEX IF NOT EXISTS idx_pending_signups_email ON pending_signups(email);
 -- Demo auto-close blocklist: emails of auto-closed Demo accounts may
 -- never sign up again. Self-service delete does NOT blocklist, and
 -- admin manual creation bypasses the blocklist.
+-- L2 (2026-12-10): unconfirmed TOTP setup secrets, server-side,
+-- keyed by user id, 10-minute life, shown-once flag. Replaces holding
+-- the secret in the signed session cookie.
+CREATE TABLE IF NOT EXISTS totp_pending_secrets (
+    user_id INTEGER PRIMARY KEY,
+    secret TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    shown INTEGER NOT NULL DEFAULT 0
+);
 CREATE TABLE IF NOT EXISTS closed_demos (
     email TEXT PRIMARY KEY,
     user_id INTEGER,
@@ -311,6 +320,22 @@ def init_db():
         # scan so a resume reuses the same filter. NULL/'' = no filter.
         if "commodity" not in scan_cols:
             conn.execute("ALTER TABLE scans ADD COLUMN commodity TEXT")
+        # Migration (2026-12-10, H1): password_resets.code held
+        # PLAINTEXT reset codes — replaced by code_hash. Any live
+        # plaintext code is invalidated (the user re-requests and the
+        # admin generates a fresh shown-once code) and the old values
+        # are blanked so no plaintext code survives in the database.
+        pr_cols = [r[1] for r in conn.execute(
+            "PRAGMA table_info(password_resets)").fetchall()]
+        if "code_hash" not in pr_cols:
+            conn.execute("ALTER TABLE password_resets"
+                         " ADD COLUMN code_hash TEXT")
+            conn.execute("UPDATE password_resets SET used=1 WHERE used=0")
+            try:
+                conn.execute("UPDATE password_resets SET code='' "
+                             "WHERE code IS NOT NULL")
+            except sqlite3.Error:
+                pass
         conn.commit()
     finally:
         conn.close()
